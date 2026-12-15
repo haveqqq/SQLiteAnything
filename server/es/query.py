@@ -47,12 +47,15 @@ mapping 类型                   本实现口径
     （``text_values``），否则这类查询会被预筛漏掉；只索引字符串叶子时，这类查询
     在语义层仍判对，但需要 store 侧配合（或退回全表扫）才能保证召回。
 11. ``fuzzy`` 用 Python 编辑距离（Levenshtein，``transpositions`` 时用 OSA 换位），
-    ``fuzziness`` 的 ``AUTO`` 与 ES 同规则（≤2 字符 0、3–5 字符 1、其余 2）；
-    只支持 ``text``/``keyword``（数值/布尔/日期显式 400），不做 FTS 预筛；
+    ``fuzziness`` 的 ``AUTO`` 与 ES 同规则（≤2 字符 0、3–5 字符 1、其余 2），按**查询词项**长度算；
+    ``text`` 字段把查询折成词项后与字段词项逐一比（任一在距离内即命中），``keyword``
+    整串区分大小写；只支持 ``text``/``keyword``（数值/布尔/日期显式 400），不做 FTS 预筛；
 12. ``match_bool_prefix`` 最后一个词项按前缀、其余按词项；``keyword`` 整串前缀
     （不分词），``operator``/``minimum_should_match`` 按 clause 计数（与 ``match`` 同口径）；
 13. ``date_histogram`` 只按 **UTC** 分桶（``time_zone`` 只接受 UTC），``week`` 从周一开始，
-    ``key_as_string`` 恒为 ISO8601 毫秒格式；不支持 ``format``/``extended_bounds``。
+    ``key_as_string`` 恒为 ISO8601 毫秒格式；不支持 ``format``/``extended_bounds``/``offset``；
+14. ``histogram``/``date_histogram`` 的 ``min_doc_count`` 默认 0（与 ES 同口径：补齐首尾之间的
+    空桶），桶数超过 ``max_buckets``（65536）显式报错；``histogram`` 的 ``key`` 整数值回 ``int``。
 """
 from __future__ import annotations
 
@@ -616,15 +619,16 @@ def _auto_fuzziness(term: str) -> int:
     return 2
 
 
-def _fuzziness(spec, term: str) -> int:
+def _explicit_fuzziness(spec) -> int | None:
+    """把显式 ``fuzziness`` 规整成 0/1/2；``None``/``AUTO`` 返回 ``None``（要词项长度）。"""
     if spec is None:
-        return _auto_fuzziness(term)
+        return None
     if isinstance(spec, bool):
         raise QueryError(f"[fuzzy] invalid fuzziness [{spec!r}]")
     if isinstance(spec, str):
         text = spec.strip()
         if text.upper() == "AUTO":
-            return _auto_fuzziness(term)
+            return None
         if not text.lstrip("+-").isdigit():
             raise QueryError(f"[fuzzy] invalid fuzziness [{spec!r}]")
         spec = int(text)
@@ -638,6 +642,11 @@ def _fuzziness(spec, term: str) -> int:
         raise QueryError(
             f"[fuzzy] invalid fuzziness [{spec}], expected 0, 1, 2 or AUTO")
     return spec
+
+
+def _fuzziness(spec, term: str) -> int:
+    explicit = _explicit_fuzziness(spec)
+    return _auto_fuzziness(term) if explicit is None else explicit
 
 
 def _prefix_length(spec) -> int:
@@ -908,8 +917,8 @@ _FUZZY_PARAMS = frozenset({"value", "fuzziness", "prefix_length",
                            "transpositions", "boost"})
 
 
-def _q_fuzzy(source, body, mapping) -> bool:
-    """``fuzzy``：词项级编辑距离，不做分析（与 ``term`` 同口径）。"""
+def _fuzzy_options(body) -> dict:
+    """解析并校验 ``fuzzy`` 的参数（与文档无关）；返回规整后的关键字。"""
     field, spec = _single_field(body, "fuzzy")
     if isinstance(spec, dict):
         for key in spec:
@@ -931,11 +940,21 @@ def _q_fuzzy(source, body, mapping) -> bool:
         transpositions = False
     if wanted is None:
         raise QueryError(f"[fuzzy] query requires value for [{field}]")
+    _explicit_fuzziness(raw_fuzziness)
+    return {"field": field, "value": wanted, "fuzziness": raw_fuzziness,
+            "prefix_length": prefix_length, "transpositions": transpositions}
+
+
+def _q_fuzzy(source, body, mapping) -> bool:
+    """``fuzzy``：词项级编辑距离。``text`` 字段按 ``tokens()`` 词项比较（查询也折成词项），
+    ``keyword`` 整串比较、区分大小写。"""
+    options = _fuzzy_options(body)
+    field = options["field"]
     ftype = field_type(mapping, field)
     if ftype in NUMBER_TYPES or ftype in BOOL_TYPES or ftype in DATE_TYPES:
         raise QueryError(
             f"[fuzzy] query is not supported on [{ftype}] field [{field}]")
-    text = _query_text(wanted)
+    text = _query_text(options["value"])
     if ftype in KEYWORD_TYPES:
         terms = [str(value) for value in _raw_values(source, field)]
         wanted_term = text
@@ -946,9 +965,10 @@ def _q_fuzzy(source, body, mapping) -> bool:
         wanted_term = analyze.fold(text)
     if not wanted_term:
         return False
-    fuzziness = _fuzziness(raw_fuzziness, wanted_term)
+    fuzziness = _fuzziness(options["fuzziness"], wanted_term)
     return any(_fuzzy_term_matches(term, wanted_term, fuzziness,
-                                   prefix_length, transpositions)
+                                   options["prefix_length"],
+                                   options["transpositions"])
                for term in terms)
 
 
@@ -956,8 +976,8 @@ _MATCH_BOOL_PREFIX_PARAMS = frozenset({"query", "operator",
                                        "minimum_should_match", "boost"})
 
 
-def _q_match_bool_prefix(source, body, mapping) -> bool:
-    """``match_bool_prefix``：最后一个词项按前缀，其余词项按精确词项。"""
+def _match_bool_prefix_options(body) -> dict:
+    """解析并校验 ``match_bool_prefix`` 的参数（与文档无关）。"""
     field, spec = _single_field(body, "match_bool_prefix")
     if isinstance(spec, dict):
         for key in spec:
@@ -976,6 +996,17 @@ def _q_match_bool_prefix(source, body, mapping) -> bool:
         msm = None
     if operator not in ("and", "or"):
         raise QueryError(f"[match_bool_prefix] invalid operator [{operator}]")
+    _min_should_match(msm, 1)  # 只校验形态；真正的分母是用例里的词项数
+    return {"field": field, "text": text, "operator": operator, "msm": msm}
+
+
+def _q_match_bool_prefix(source, body, mapping) -> bool:
+    """``match_bool_prefix``：最后一个词项按前缀，其余词项按精确词项。"""
+    options = _match_bool_prefix_options(body)
+    field = options["field"]
+    text = options["text"]
+    operator = options["operator"]
+    msm = options["msm"]
     ftype = field_type(mapping, field)
     if ftype in NUMBER_TYPES or ftype in BOOL_TYPES or ftype in DATE_TYPES:
         raise QueryError(
@@ -1211,21 +1242,14 @@ def _plan_multi_match(body) -> str | None:
 
 def _plan_match_bool_prefix(body) -> str | None:
     """最后一个词项用前缀（``term*``），其余词项用精确词项；OR/AND 均为安全放大。"""
-    field, spec = _single_field(body, "match_bool_prefix")
-    if isinstance(spec, dict):
-        text = spec.get("query")
-        operator = str(spec.get("operator", "or")).strip().lower()
-        msm = spec.get("minimum_should_match")
-    else:
-        text = spec
-        operator = "or"
-        msm = None
-    tokens = _unique_tokens(text)
+    options = _match_bool_prefix_options(body)
+    tokens = _unique_tokens(options["text"])
     if not tokens:
         return None
+    msm = options["msm"]
     if msm is not None:
         required = _min_should_match(msm, len(tokens))
-    elif operator == "and":
+    elif options["operator"] == "and":
         required = len(tokens)
     else:
         required = 1
@@ -1285,8 +1309,10 @@ def _plan(q) -> str | None:
     kind, body = next(iter(q.items()))
     if kind in ("match_all", "match_none"):
         return None
-    if kind in ("term", "terms", "ids", "exists", "range", "wildcard", "regexp",
-                "fuzzy"):
+    if kind in ("term", "terms", "ids", "exists", "range", "wildcard", "regexp"):
+        return None
+    if kind == "fuzzy":
+        _fuzzy_options(body)  # 参数/取值先校验：空索引也要报错
         return None
     if kind == "prefix":
         return _plan_prefix(body)
@@ -1885,9 +1911,10 @@ def _agg_offset(body: dict, name: str) -> float:
     return number
 
 
-def _clean_number(value: float) -> float:
-    """收掉二进制浮点误差（``0.30000000000000004`` → ``0.3``）。"""
-    return round(float(value), 10)
+def _clean_number(value: float) -> float | int:
+    """收掉二进制浮点误差（``0.30000000000000004`` → ``0.3``）；整数值回 ``int``。"""
+    cleaned = round(float(value), 10)
+    return int(cleaned) if cleaned.is_integer() else cleaned
 
 
 _HISTOGRAM_PARAMS = frozenset({"field", "interval", "min_doc_count", "offset"})
@@ -1908,6 +1935,9 @@ def _agg_histogram(docs, spec, mapping) -> dict:
                          f"got [{ftype}] for [{field}]")
     interval = _agg_positive_number(body, "interval", "histogram")
     offset = _agg_offset(body, "histogram")
+    if offset < 0 or offset >= interval:
+        raise QueryError(f"[histogram] offset must be in [0, interval), "
+                         f"got [{offset:g}] with interval [{interval:g}]")
     min_doc_count = _agg_int(body, "min_doc_count", 0, "histogram")
     sub_aggs = _sub_aggs(spec)
 
@@ -2018,18 +2048,30 @@ def _calendar_next(moment: datetime, unit: str) -> datetime:
                           month=month % 12 + 1)
 
 
+#: epoch 参照点；不用 ``datetime.fromtimestamp``——Windows 上负时间戳会抛 OSError
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _utc(seconds: float) -> datetime:
+    """epoch 秒 → UTC ``datetime``（跨平台，负值也安全）。"""
+    return _EPOCH + timedelta(seconds=seconds)
+
+
+def _epoch_seconds(moment: datetime) -> float:
+    return (moment - _EPOCH).total_seconds()
+
+
 def _date_bucket_key(stamp: float, calendar: str | None,
                      fixed: int | None) -> int:
     if calendar is not None:
-        start = _calendar_start(
-            datetime.fromtimestamp(stamp, tz=timezone.utc), calendar)
-        return int(start.timestamp()) * 1000
+        start = _calendar_start(_utc(stamp), calendar)
+        return int(_epoch_seconds(start)) * 1000
     millis = int(math.floor(stamp * 1000))
     return (millis // fixed) * fixed  # type: ignore[operator]
 
 
 def _date_key_string(key: int) -> str:
-    moment = datetime.fromtimestamp(key / 1000, tz=timezone.utc)
+    moment = _utc(key / 1000)
     return moment.strftime("%Y-%m-%dT%H:%M:%S") + f".{key % 1000:03d}Z"
 
 
@@ -2084,12 +2126,10 @@ def _agg_date_histogram(docs, spec, mapping) -> dict:
     if buckets and min_doc_count == 0:
         low, high = min(buckets), max(buckets)
         if calendar_unit is not None:
-            cursor = _calendar_next(
-                datetime.fromtimestamp(low / 1000, tz=timezone.utc),
-                calendar_unit)
+            cursor = _calendar_next(_utc(low / 1000), calendar_unit)
             count = 1
             while True:
-                key = int(cursor.timestamp()) * 1000
+                key = int(_epoch_seconds(cursor)) * 1000
                 if key >= high:
                     break
                 buckets.setdefault(key, {"key": key, "doc_count": 0, "docs": []})
